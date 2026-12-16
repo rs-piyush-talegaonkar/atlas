@@ -3,7 +3,7 @@
 A small team assistant agent, built incrementally as the practice project for the
 Agentic AI Developer Program.
 
-**Status: Module 0, plus `code_agent` on branch `TOR-27399`.** This is the project skeleton — the package layout, tooling and
+**Status: Module 0, plus `code_agent` (TOR-27399).** This is the project skeleton — the package layout, tooling and
 environment are in place. Each module of the program adds
 a layer: schemas and async clients, then a single tool-calling agent, then retrieval,
 then multiple agents, and so on.
@@ -67,45 +67,70 @@ code is what makes the agents testable with a fake model.
 ## The code agent
 
 `src/atlas/agents/code_agent/` answers questions about a GitHub repository by
-reading its code. It is built on [Google ADK](https://adk.dev/) 2.x as a
-workflow graph: three scouts gather evidence independently, a join barrier
-waits for all of them, and a reporter that holds no tools writes the answer.
+reading its code. It is built on [Google ADK](https://adk.dev/) 2.x and
+orchestrated **dynamically**: an LLM coordinator decides at run time which
+scouts to call, with what request, and whether to send one back for more.
 
 ```mermaid
 flowchart TD
-    START([START])
+    USER([question])
+    COORD["code_agent - coordinator<br/>holds no GitHub tools"]
 
     S1["structure_scout<br/>list_repo_files"]
     S2["dependency_scout<br/>list_repo_files, read_repo_file"]
     S3["code_scout<br/>search_repo_code, read_repo_file"]
 
-    GATHER{{"gather - JoinNode<br/>waits for all three"}}
-    REPORTER["reporter<br/>holds no tools"]
     OUT([answer])
 
-    START --> S1
-    START --> S2
-    START --> S3
-
-    S1 -->|state: structure| GATHER
-    S2 -->|state: dependencies| GATHER
-    S3 -->|state: code| GATHER
-
-    GATHER --> REPORTER
-    REPORTER --> OUT
+    USER --> COORD
+    COORD -.->|tool call: request| S1
+    COORD -.->|tool call: request| S2
+    COORD -.->|tool call: request| S3
+    S1 -.->|report| COORD
+    S2 -.->|report| COORD
+    S3 -.->|report| COORD
+    COORD --> OUT
 ```
 
-The tool split is the design, not decoration. `structure_scout` can only list
-directories, `code_scout` can only search and read, and the reporter can fetch
-nothing at all - so it cannot cite a file no scout actually opened. That
-guarantee is structural rather than a request in a prompt, and
-`tests/test_agent_graph.py` asserts it.
+Dotted edges are optional: the coordinator's model chooses them per question.
+A question about one dependency calls `dependency_scout` alone; a question
+about models and versions calls two or three, and may call `code_scout` again
+with exact file paths once `structure_scout` has found them.
 
-Each scout writes its findings to a state key; the reporter reads all three
-through `{structure}`, `{dependencies}` and `{code}` in its instruction.
+### How the dynamic call works
+
+The scouts are the coordinator's `sub_agents` with `mode="single_turn"`. ADK
+2.x wraps each such sub-agent as a tool on its parent, named after the agent
+and described by its `description`. When the coordinator calls one, the scout
+runs to completion on its own tools and its final text comes back as the tool
+result, so control always returns to the coordinator, which writes the answer.
+
+ADK offers two other ways to put agents under an LLM's control:
+
+| mechanism | what happens | when to use it |
+|---|---|---|
+| `sub_agents`, `mode="single_turn"` (used here) | sub-agent runs as a tool call, result returns to the caller | the caller must combine several specialists' results |
+| `sub_agents`, `mode="chat"` (default) | model calls `transfer_to_agent`; the sub-agent takes over the conversation | routing a user to the right specialist, who then talks to them directly |
+| `tools=[AgentTool(agent)]` | explicit wrapper, same shape as single_turn | wrapping an agent that is not a sub-agent, or one shared between parents |
+
+Each scout's `description` is therefore a routing rule ("Use when the question
+is about ..."), and the scouts set `disallow_transfer_to_parent` and
+`disallow_transfer_to_peers` because ADK otherwise hands even a single-turn
+sub-agent a `transfer_to_agent` tool, which `code_scout` used mid-task.
+
+The tool split still matters: the coordinator can fetch nothing itself, so it
+cannot cite a file no scout opened. `tests/test_agent_structure.py` asserts
+this and the rest of the wiring.
+
+The previous version was a static graph (fan out to all three scouts, join,
+reporter). It is in the git history at `676dbb1`. There is no like-for-like
+benchmark, but on `gemini-3.1-flash-lite` a narrow dependency question called
+one scout (3 tool calls, 26 s) and a two-part models-and-version question took
+12 tool calls in about a minute. The graph ran every scout on every question; its one
+completed run made 36 calls in 626 s, before the loop guard existed.
 
 Run it with the ADK dev UI, which renders the graph and every tool call as a
-trace you can step through:
+trace you can step through, including each coordinator-to-scout call:
 
 ```bash
 uv run adk web src/atlas/agents --port 8000
@@ -119,7 +144,6 @@ Configuration lives in `.env` (see `.env.example`):
 | `GITHUB_TOKEN` | fine-grained PAT; Contents and Metadata read-only is enough |
 | `GITHUB_REPO` | repository to read, as `owner/name` |
 | `ATLAS_MODEL` | model override. Free-tier flash models allow only 20 requests per day, flash-lite 15 per minute |
-| `ATLAS_CONCURRENCY` | how many scouts run at once. 1 by default, to stay under the rate limit |
 
 Note that the agent reads the repository's **default branch on GitHub**, not
 your local working tree. Unpushed work is invisible to it.

@@ -15,6 +15,11 @@ import httpx
 API_BASE = "https://api.github.com"
 TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 MAX_CHARS = 20_000
+NO_HITS_NOTE = (
+    "No hits. GitHub's code search index can lag behind recent pushes or skip "
+    "a repository entirely, so this does not prove the code is absent. List "
+    "and read the directory where it would live before concluding that."
+)
 
 
 def _repo() -> str:
@@ -116,7 +121,8 @@ async def search_repo_code(query: str) -> dict:
 
     Returns:
         A dict with "repo", "query", "total" and "matches". Each match carries
-        "path" and "url". At most 20 matches are returned.
+        "path" and "url". At most 20 matches are returned. When there are no
+        matches, "note" warns that the result does not prove absence.
     """
     repo = _repo()
     async with _client() as client:
@@ -128,9 +134,16 @@ async def search_repo_code(query: str) -> dict:
         response.raise_for_status()
         payload = response.json()
     matches = [{"path": i["path"], "url": i["html_url"]} for i in payload.get("items", [])]
-    return {
+    result = {
         "repo": repo,
         "query": query,
         "total": payload.get("total_count", 0),
         "matches": matches,
     }
+    if not matches:
+        # GitHub's code index lags recent pushes and may not cover a young or
+        # small repository at all: this repo's own schemas returned zero hits
+        # while plainly present. A model reads [] as "does not exist" unless
+        # told otherwise, so the caveat travels with the data.
+        result["note"] = NO_HITS_NOTE
+    return result

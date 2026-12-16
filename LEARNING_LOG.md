@@ -217,3 +217,48 @@ Free tier quota: 15 `generate_content` requests per minute, per model.
 - Would a token-bucket limiter in front of the model beat backoff on a
   per-minute quota?
 - Does `max_concurrency` throttle model calls or only node scheduling?
+
+### 2026-12-16: static graph to dynamic orchestration
+Replaced the `Workflow` graph with an `LlmAgent` coordinator whose `sub_agents`
+are the three scouts in `mode="single_turn"`. ADK 2.x wraps each single-turn
+sub-agent as a tool on its parent (`LlmAgent._build_mode_tools`), so the
+coordinator's model chooses which scouts to call and with what request, and
+every report returns to it as a tool result.
+
+Measured on gemini-3.1-flash-lite (not a like-for-like benchmark):
+- "Which version of google-adk does this project require?" - one scout, 3 tool
+  calls, 26 s, correct.
+- "Which Pydantic models ... and which pydantic version?" - 2 of 4 runs wrong
+  until the fixes below; then 2 of 2 correct, 12 tool calls, 54 s and 64 s.
+
+What surprised me / got wrong:
+1. **GitHub code search returns nothing for this repo.** Zero hits for
+   `BaseModel` and even `Document` while `src/atlas/schemas/document.py` sits
+   on main. The index lags or skips young repositories. The static graph hid
+   this because the reporter had three reports to triangulate; the dynamic
+   coordinator called `code_scout` alone, got `[]`, and stated that no models
+   exist. Fix in two places: the search tool now returns a `note` when empty
+   saying it is not proof of absence, and the coordinator must list the
+   directory before claiming something is missing. A tool that returns an
+   empty list is making a claim, so the caveat has to travel with the data.
+   That fixed one run and failed the next: the coordinator saw `schemas/` but
+   sent `code_scout` to search again, and `code_scout` spent 16 calls
+   rephrasing queries against an index that returns nothing. What worked was
+   concrete orders on both sides: list down to files, then hand `code_scout`
+   exact paths with an example; and `code_scout` stops after one empty search.
+   A weak model follows a procedure, not a principle.
+2. **Single-turn sub-agents still get `transfer_to_agent`.** `code_scout`
+   called it mid-task. The instruction text for transfer is suppressed in
+   single-turn mode, but the tool is not. Set `disallow_transfer_to_parent`
+   and `disallow_transfer_to_peers` on every scout.
+3. **`retry_config` stopped being the right hook.** It is a workflow-node
+   field; a single-turn scout runs inside the coordinator's tool call. Moved
+   retry down to the HTTP layer (`HttpRetryOptions` on
+   `generate_content_config`): it covers every model request whatever the
+   orchestration, and retrying one request repeats nothing that succeeded.
+4. **ADK appends the scout wrappers to the coordinator's `.tools`**, so "holds
+   no tools" became "holds only the scouts" in the test.
+
+Trade-off: the plan is no longer visible in code. The graph's edges were the
+documentation; now the routing lives in the coordinator's instruction and the
+scouts' descriptions, and can only be checked by running it.

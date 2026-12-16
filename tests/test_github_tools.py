@@ -187,6 +187,18 @@ async def test_search_with_no_matches_returns_empty(mock_api):
     assert result["total"] == 0
 
 
+async def test_search_with_no_matches_warns_it_is_not_proof_of_absence(mock_api):
+    mock_api(always({"total_count": 0, "items": []}))
+    result = await github.search_repo_code("nothing")
+    assert result["note"] == github.NO_HITS_NOTE
+
+
+async def test_search_with_matches_carries_no_note(mock_api):
+    mock_api(always({"total_count": 1, "items": [{"path": "a.py", "html_url": "u"}]}))
+    result = await github.search_repo_code("x")
+    assert "note" not in result
+
+
 async def test_search_rate_limited_returns_error(mock_api):
     mock_api(always({"message": "rate limited"}, status=403))
     result = await github.search_repo_code("BaseModel")
